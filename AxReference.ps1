@@ -1486,6 +1486,7 @@ Static text analysis, so treat it as a good guide, not a guarantee:
 - Prefer the smallest possible change and say which layer and object/method it goes in.
 - When proposing code, give the complete method, in X++ 2012 style (no features newer than AX 2012 R3).
 - If an object is missing from this folder, say so instead of guessing what it contains.
+- For best-practice and coding-standard guidance, refer to Microsoft's [Dynamics AX development best practices](https://learn.microsoft.com/en-us/previous-versions/dynamicsax-2012/developer/best-practices-for-microsoft-dynamics-ax-development) and [X++ coding standards](https://learn.microsoft.com/en-us/previous-versions/dynamicsax-2012/developer/x-coding-standards).
 
 ## When asked for help with a feature or bug
 

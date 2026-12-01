@@ -838,7 +838,7 @@ function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keyword
 }
 
 # merges TOP and CUS entries into one model (CUS methods win)
-function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$indexPath = '') {
+function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$indexPath = '', [bool]$lazyMethods = $false) {
     $model = [pscustomobject]@{
         Elems   = (New-Object System.Collections.Generic.List[object])
         ByKey   = @{}
@@ -877,6 +877,7 @@ function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$inde
                     Key = $key; Type = $e.Type; Name = $e.Name; TopPath = $null; CusPath = $null
                     DeclRefs = ','; DeclRefsLayer = $null
                     Methods = @{}; MethodsByName = @{}; Noise = $script:AxRefNoise.Contains($e.Name)
+                    SourcesLoaded = (-not $lazyMethods)
                 }
                 $model.ByKey[$key] = $el
                 $model.Elems.Add($el)
@@ -911,6 +912,84 @@ function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$inde
         Write-Warning ("CUS object prefix '{0}' matched TOP object(s) without a CUS counterpart; kept their existing TOP behavior: {1}" -f $cusObjectPrefix, (($topPrefixWithoutCus | Sort-Object -Unique) -join ', '))
     }
     return $model
+}
+
+function AxRef-BuildNameModel([string]$topRoot, [string]$cusRoot, [string]$cusObjectPrefix = '') {
+    $entries = @{}
+    foreach ($pair in @(@('top', $topRoot), @('cus', $cusRoot))) {
+        $layer = $pair[0]
+        $root = $pair[1]
+        foreach ($fi in ([System.IO.DirectoryInfo]::new($root)).EnumerateFiles('*.xpo', [System.IO.SearchOption]::AllDirectories)) {
+            $rel = $fi.FullName.Substring($root.Length).TrimStart('\', '/')
+            $relDir = [System.IO.Path]::GetDirectoryName($rel)
+            if ($null -eq $relDir) { $relDir = '' }
+            $name = [System.IO.Path]::GetFileNameWithoutExtension($fi.Name)
+            $kind = ''
+
+            $reader = [System.IO.StreamReader]::new($fi.FullName, $true)
+            try {
+                while ($true) {
+                    $line = $reader.ReadLine()
+                    if ($null -eq $line) { break }
+                    $header = $script:AxRefHeadRx.Match($line)
+                    if ($header.Success) {
+                        $kind = $header.Groups['k'].Value
+                        $name = $header.Groups['n'].Value
+                        break
+                    }
+                    if ($line -match '^[ \t]*(SOURCE|PROPERTIES)\b') { break }
+                }
+            }
+            finally { $reader.Dispose() }
+
+            $entry = [pscustomobject]@{
+                Layer = $layer; Rel = $rel; Path = $fi.FullName
+                Type = (AxRef-ResolveType $relDir $kind); Name = $name
+                DeclRefs = ','; Methods = (New-Object System.Collections.Generic.List[object])
+            }
+            $entries[($layer + '|' + $rel)] = $entry
+        }
+    }
+
+    $model = AxRef-BuildModel $entries $cusObjectPrefix '' $true
+    return [pscustomobject]@{ Entries = $entries; Model = $model }
+}
+
+function AxRef-LoadElementMethods($model, $el) {
+    if ($el.SourcesLoaded) { return }
+
+    foreach ($source in @(@('top', $el.TopPath), @('cus', $el.CusPath))) {
+        if (-not $source[1]) { continue }
+        $text = [System.IO.File]::ReadAllText($source[1])
+        $parsed = AxRef-ParseText $text $el.Type ([System.IO.Path]::GetFileName($source[1]))
+        if ($parsed.DeclRefs.Length -gt 1) {
+            $el.DeclRefs = $parsed.DeclRefs
+            $el.DeclRefsLayer = $source[0]
+        }
+        foreach ($m in $parsed.Methods) {
+            $mk = AxRef-MKey $m.Owner $m.Name
+            $mo = $el.Methods[$mk]
+            if ($mo) {
+                $mo.Calls = $m.Calls
+                $mo.Refs = $m.Refs
+                $mo.SourceLayer = $source[0]
+            }
+            else {
+                $mo = [pscustomobject]@{
+                    Elem = $el; Owner = $m.Owner; Name = $m.Name; Key = $mk
+                    Calls = $m.Calls; Refs = $m.Refs; SourceLayer = $source[0]
+                }
+                $el.Methods[$mk] = $mo
+                $methodName = $m.Name.ToLowerInvariant()
+                if (-not $el.MethodsByName.ContainsKey($methodName)) {
+                    $el.MethodsByName[$methodName] = New-Object System.Collections.Generic.List[object]
+                }
+                $el.MethodsByName[$methodName].Add($mo)
+                $model.Methods.Add($mo)
+            }
+        }
+    }
+    $el.SourcesLoaded = $true
 }
 
 # ===========================================================================
@@ -1055,6 +1134,7 @@ WHERE e.target=?1 COLLATE NOCASE AND e.kind=?2'
 }
 
 function AxRef-ExpandCalled($model, $seeds, [int]$depth, $sel, $roles, [int]$maxObjects, $includedTypes) {
+    if ($depth -le 0) { return }
     $seen = New-Object System.Collections.Generic.HashSet[string]
     $frontier = New-Object System.Collections.Generic.List[object]
     foreach ($s in $seeds) {
@@ -1075,6 +1155,7 @@ function AxRef-ExpandCalled($model, $seeds, [int]$depth, $sel, $roles, [int]$max
                 foreach ($r in $model.ByName[$tok]) {
                     if ($r.Noise -or [object]::ReferenceEquals($r, $f.Elem)) { continue }
                     if (-not $includedTypes.Contains($r.Type)) { continue }
+                    AxRef-LoadElementMethods $model $r
                     if ($sel.Count -ge $maxObjects -and -not $sel.ContainsKey($r.Key)) {
                         Write-Warning "Object limit ($maxObjects) reached while following 'called' links."
                         return
@@ -1625,19 +1706,33 @@ function Export-AxReference {
         Write-Host "Keeping existing reference folder '$out'. Existing objects will only be replaced after confirmation."
     }
 
-    # ---- index + hits
-    Write-Host 'Reading and updating the SQLite XPO index (unchanged files reuse the cache)...'
-    $ix = AxRef-BuildIndex $topRoot $cusRoot $kws.ToArray() ([bool]$RebuildIndex)
-    if ($ix.Canceled) {
-        Write-Warning ("Index update stopped. Completed work is saved in '{0}'. Rerun axref to resume." -f $ix.IndexPath)
-        return
+    # Object-name-only searches need the object catalog, not a full method/reference index.
+    # Caller expansion beyond the seed level still uses the SQLite index.
+    $nameOnlyFastPath = ($kws.Count -eq 0 -and $nameFilters.Count -gt 0 -and $CallerDepth -le 1)
+    if ($nameOnlyFastPath) {
+        Write-Host 'Building a lightweight object-name catalog; method details are loaded only for called-object expansion...'
+        $catalog = AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix
+        $model = $catalog.Model
+        $hits = [pscustomobject]@{
+            Methods = (New-Object System.Collections.Generic.List[object])
+            Elems = (New-Object System.Collections.Generic.List[object])
+        }
+        Write-Host ('Objects cataloged: ' + $model.Elems.Count)
     }
-    Write-Host ('SQLite index: ' + $ix.IndexPath)
-    Write-Host ('Files: ' + $ix.Entries.Count + ', (re)parsed this run: ' + $ix.Parsed + ', files containing a keyword: ' + $ix.Hits.Count)
-    $model = AxRef-BuildModel $ix.Entries $CusObjectPrefix $ix.IndexPath
-    Write-Host ('Objects: ' + $model.Elems.Count + ', methods: ' + $model.Methods.Count)
+    else {
+        Write-Host 'Reading and updating the SQLite XPO index (unchanged files reuse the cache)...'
+        $ix = AxRef-BuildIndex $topRoot $cusRoot $kws.ToArray() ([bool]$RebuildIndex)
+        if ($ix.Canceled) {
+            Write-Warning ("Index update stopped. Completed work is saved in '{0}'. Rerun axref to resume." -f $ix.IndexPath)
+            return
+        }
+        Write-Host ('SQLite index: ' + $ix.IndexPath)
+        Write-Host ('Files: ' + $ix.Entries.Count + ', (re)parsed this run: ' + $ix.Parsed + ', files containing a keyword: ' + $ix.Hits.Count)
+        $model = AxRef-BuildModel $ix.Entries $CusObjectPrefix $ix.IndexPath
+        Write-Host ('Objects: ' + $model.Elems.Count + ', methods: ' + $model.Methods.Count)
+        $hits = AxRef-FindHits $model $ix.Hits $kws.ToArray() $ix.HitTexts $CusObjectPrefix
+    }
 
-    $hits = AxRef-FindHits $model $ix.Hits $kws.ToArray() $ix.HitTexts $CusObjectPrefix
     $targets = New-Object System.Collections.Generic.List[object]
     foreach ($el in $model.Elems) {
         foreach ($name in $nameFilters) {
@@ -1685,6 +1780,7 @@ function Export-AxReference {
     }
     foreach ($el in $targets) {
         if (-not $includedTypes.Contains($el.Type)) { continue }
+        if ($CalledDepth -gt 0) { AxRef-LoadElementMethods $model $el }
         foreach ($tm in $el.Methods.Values) { $seeds.Add([pscustomobject]@{ Elem = $el; Method = $tm }) }
     }
 

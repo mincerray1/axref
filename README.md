@@ -104,6 +104,8 @@ Pass multiple fragments as an array:
 axref -ObjectNameContains PurchAgree,SalesLine
 ```
 
+With no keywords and both depths set to `0`, the extractor scans the XPO headers but keeps only matching objects in memory; it does not build the SQLite index or load method references. Learning a project template from a sample still requires a catalog of all objects.
+
 Keyword and name searches can be combined:
 
 ```powershell
@@ -118,7 +120,7 @@ axref -Keyword validateWrite -ObjectNameContains PurchAgree,SalesLine -CusObject
 axref -BuildIndex
 ```
 
-The index is stored under `$HOME\.axref`. Normal extraction runs update and reuse this index, which avoids reparsing unchanged XPO files. Use `-RebuildIndex` on an extraction run to rebuild it from the selected source folders.
+The index is stored under `$HOME\.axref`. Keyword searches and searches with caller depth above `1` update and reuse this index, which avoids reparsing unchanged XPO files. Use `-RebuildIndex` on those extraction runs to rebuild it from the selected source folders. Name-only searches with caller depth `0` or `1` do not update the index.
 
 ## Output
 
@@ -158,7 +160,7 @@ Get-Command axref -Syntax
 
 ## Technical design
 
-The extractor uses ripgrep when available to find XPO files containing requested keywords quickly; PowerShell retains a fallback search path. In either case, it parses the XPO files with compiled .NET regular expressions and stores file metadata, parsed object data, methods, and reference edges in a SQLite index under `$HOME\.axref`. The index is keyed to the source roots and reuses cached parses for unchanged files; changed files are reparsed during later runs.
+For indexed searches, the extractor uses ripgrep when available to find XPO files containing requested keywords quickly; PowerShell retains a fallback search path. It parses XPO files with compiled .NET regular expressions and stores file metadata, parsed object data, methods, and reference edges in a SQLite index under `$HOME\.axref`. The index is keyed to the source roots and reuses cached parses for unchanged files; changed files are reparsed during later runs. Name-only searches with caller depth `0` or `1` instead scan XPO headers and load method details on demand for called-object traversal. When both depths are `0`, only matching objects are retained.
 
 It builds an in-memory model from TOP and CUS entries, resolves object types and references, and uses the CUS data for customizations while retaining TOP data for the full object view. Keyword matches and object-name matches seed selection. Caller traversal uses reverse reference edges; called-object traversal follows references outward. Both honor the configured depth, included types, and object limit.
 

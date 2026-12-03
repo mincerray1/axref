@@ -838,7 +838,7 @@ function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keyword
 }
 
 # merges TOP and CUS entries into one model (CUS methods win)
-function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$indexPath = '', [bool]$lazyMethods = $false) {
+function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$indexPath = '', [bool]$lazyMethods = $false, [string]$activity = 'Building object model') {
     $model = [pscustomobject]@{
         Elems   = (New-Object System.Collections.Generic.List[object])
         ByKey   = @{}
@@ -854,7 +854,7 @@ function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$inde
         }
     }
     $topPrefixWithoutCus = New-Object System.Collections.Generic.List[string]
-    $act = 'Building object model'
+    $act = $activity
     $modelTimer = [System.Diagnostics.Stopwatch]::StartNew()
     $done = 0; $all = $entries.Count
     foreach ($layer in @('top', 'cus')) {
@@ -914,7 +914,7 @@ function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$inde
     return $model
 }
 
-function AxRef-BuildNameModel([string]$topRoot, [string]$cusRoot, [string]$cusObjectPrefix = '') {
+function AxRef-BuildNameModel([string]$topRoot, [string]$cusRoot, [string]$cusObjectPrefix = '', [string[]]$nameFilters = @()) {
     $entries = @{}
     foreach ($pair in @(@('top', $topRoot), @('cus', $cusRoot))) {
         $layer = $pair[0]
@@ -942,6 +942,17 @@ function AxRef-BuildNameModel([string]$topRoot, [string]$cusRoot, [string]$cusOb
             }
             finally { $reader.Dispose() }
 
+            if ($nameFilters.Count -gt 0) {
+                $matched = $false
+                foreach ($fragment in $nameFilters) {
+                    if ($name.IndexOf($fragment, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $matched = $true
+                        break
+                    }
+                }
+                if (-not $matched) { continue }
+            }
+
             $entry = [pscustomobject]@{
                 Layer = $layer; Rel = $rel; Path = $fi.FullName
                 Type = (AxRef-ResolveType $relDir $kind); Name = $name
@@ -951,7 +962,9 @@ function AxRef-BuildNameModel([string]$topRoot, [string]$cusRoot, [string]$cusOb
         }
     }
 
-    $model = AxRef-BuildModel $entries $cusObjectPrefix '' $true
+    $activity = 'Building object model'
+    if ($nameFilters.Count -gt 0) { $activity = 'Pairing matching objects' }
+    $model = AxRef-BuildModel $entries $cusObjectPrefix '' $true $activity
     return [pscustomobject]@{ Entries = $entries; Model = $model }
 }
 
@@ -1709,15 +1722,23 @@ function Export-AxReference {
     # Object-name-only searches need the object catalog, not a full method/reference index.
     # Caller expansion beyond the seed level still uses the SQLite index.
     $nameOnlyFastPath = ($kws.Count -eq 0 -and $nameFilters.Count -gt 0 -and $CallerDepth -le 1)
+    $directNameOnly = ($nameOnlyFastPath -and $CallerDepth -eq 0 -and $CalledDepth -eq 0)
     if ($nameOnlyFastPath) {
-        Write-Host 'Building a lightweight object-name catalog; method details are loaded only for called-object expansion...'
-        $catalog = AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix
+        if ($directNameOnly) {
+            Write-Host 'Scanning object names and pairing matching TOP/CUS files...'
+            $catalog = AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix $nameFilters.ToArray()
+        }
+        else {
+            Write-Host 'Building a lightweight object-name catalog; method details are loaded only for called-object expansion...'
+            $catalog = AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix
+        }
         $model = $catalog.Model
         $hits = [pscustomobject]@{
             Methods = (New-Object System.Collections.Generic.List[object])
             Elems = (New-Object System.Collections.Generic.List[object])
         }
-        Write-Host ('Objects cataloged: ' + $model.Elems.Count)
+        if ($directNameOnly) { Write-Host ('Matching objects cataloged: ' + $model.Elems.Count) }
+        else { Write-Host ('Objects cataloged: ' + $model.Elems.Count) }
     }
     else {
         Write-Host 'Reading and updating the SQLite XPO index (unchanged files reuse the cache)...'
@@ -1875,14 +1896,28 @@ function Export-AxReference {
         $defName = 'Reference_' + (($projectSeed -replace '[^A-Za-z0-9_]', ''))
         if (-not $ProjectName) { $ProjectName = AxRef-Ask 'Project name' $defName }
         $tpl = AxRef-LoadTemplate
-        if ($ProjectSample) { $tpl = AxRef-LearnTemplate $ProjectSample $model }
+        if ($ProjectSample) {
+            $templateModel = $model
+            if ($directNameOnly) {
+                Write-Host 'Cataloging all objects to learn the project template...'
+                $templateModel = (AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix).Model
+            }
+            $tpl = AxRef-LearnTemplate $ProjectSample $templateModel
+        }
         if (-not $tpl) {
             Write-Host ''
             Write-Host 'The project xpo layout is learned once from a small project exported from your own AX.'
             Write-Host 'In AX: create a project, add ONE object of each type you care about to it (class, table, form, ...;'
             Write-Host 'use objects that exist in your top/cus folders), then export the project to .xpo.'
             $sp = AxRef-Ask 'Path to that sample project .xpo (Enter to skip)' ''
-            if ($sp) { $tpl = AxRef-LearnTemplate $sp $model }
+            if ($sp) {
+                $templateModel = $model
+                if ($directNameOnly) {
+                    Write-Host 'Cataloging all objects to learn the project template...'
+                    $templateModel = (AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix).Model
+                }
+                $tpl = AxRef-LearnTemplate $sp $templateModel
+            }
         }
         $projectElements = @()
         if ($tpl) {

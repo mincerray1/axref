@@ -622,13 +622,13 @@ function AxRef-GetKeywordHitPaths([string[]]$roots, [string[]]$keywords) {
     return , $paths
 }
 
-# Builds or incrementally updates the SQLite XPO and reverse-reference index.
-function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keywords, [bool]$rebuild, [bool]$indexOnly = $false) {
+# Builds or incrementally updates one layer's SQLite XPO and reverse-reference index.
+function AxRef-BuildLayerIndex([string]$root, [string]$layer, [string[]]$keywords, [bool]$rebuild, [bool]$indexOnly, [bool]$reuse) {
     New-Item -ItemType Directory -Force -Path $script:AxRefDir | Out-Null
     $md5 = [System.Security.Cryptography.MD5]::Create()
-    $hash = [System.BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$topRoot|$cusRoot"))).Replace('-', '')
-    $dbFile = Join-Path $script:AxRefDir "index_$hash.sqlite3"
-    $legacyFile = Join-Path $script:AxRefDir "index_$hash.tsv"
+    try { $hash = [System.BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$layer|$root"))).Replace('-', '') }
+    finally { $md5.Dispose() }
+    $dbFile = Join-Path $script:AxRefDir "index_${layer}_$hash.sqlite3"
 
     $act = 'Indexing XPO files'
     Write-Progress -Activity $act -Status 'Loading cache...' -PercentComplete 0
@@ -648,43 +648,38 @@ function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keyword
         AxRef-SqliteSchema $db
         $statements = AxRef-SqliteCreateStatements $db
 
-        if ((AxRef-SqliteMetaValue $db 'legacy_tsv_imported') -ne '1') {
-            if (-not $rebuild -and (Test-Path -LiteralPath $legacyFile)) {
-                $legacy = AxRef-ReadCache $legacyFile
-                $legacyCount = $legacy.Count
-                $migrated = 0
-                $migrationTimer = [System.Diagnostics.Stopwatch]::StartNew()
-                if ($legacyCount -gt 0) {
-                    AxRef-SqliteExec $db 'BEGIN'
-                    $transactionOpen = $true
-                    foreach ($entry in $legacy.Values) {
-                        AxRef-SqliteStoreEntry $statements $entry
-                        $migrated++
-                        if (($migrated % 500) -eq 0) {
-                            AxRef-SqliteExec $db 'COMMIT'
-                            $transactionOpen = $false
-                            $pct = [int](100 * $migrated / $legacyCount)
-                            $status = AxRef-FormatProgressStatus ("Importing existing TSV cache: {0} / {1}" -f $migrated, $legacyCount) $migrated $legacyCount $migrationTimer
-                            Write-Progress -Activity $act -Status $status -PercentComplete $pct
-                            AxRef-SqliteExec $db 'BEGIN'
-                            $transactionOpen = $true
+        $old = AxRef-SqliteLoadEntries $db $root $root $false
+        if ($reuse -and -not $rebuild -and (AxRef-SqliteMetaValue $db 'complete') -eq '1') {
+            Write-Host ("Reusing {0} index without checking for changes. Rebuild it after the export changes." -f $layer.ToUpperInvariant())
+            $hitPaths = AxRef-GetKeywordHitPaths @($root) $keywords
+            foreach ($e in $old.Values) {
+                $new[($e.Layer + '|' + $e.Rel)] = $e
+                if ($keywords.Count -gt 0) {
+                    if ($null -ne $hitPaths -and -not $hitPaths.Contains([System.IO.Path]::GetFullPath($e.Path))) { continue }
+                    $text = [System.IO.File]::ReadAllText($e.Path)
+                    foreach ($k in $keywords) {
+                        if ($text.IndexOf($k, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                            $hits.Add($e)
+                            $hitTexts[($e.Layer + '|' + $e.Rel)] = $text
+                            break
                         }
                     }
-                    AxRef-SqliteExec $db 'COMMIT'
-                    $transactionOpen = $false
                 }
             }
-            AxRef-SqliteExec $db "INSERT OR REPLACE INTO Meta(key,value) VALUES('legacy_tsv_imported','1')"
+            return [pscustomobject]@{
+                Entries = $new; Hits = $hits; HitTexts = $hitTexts; Parsed = 0
+                Canceled = $false; IndexPath = $dbFile; IndexedFiles = $new.Count
+                Elapsed = $buildTimer.Elapsed
+            }
         }
-        $legacy = $null
-        $old = AxRef-SqliteLoadEntries $db $topRoot $cusRoot (-not $indexOnly)
+        AxRef-SqliteExec $db "INSERT OR REPLACE INTO Meta(key,value) VALUES('complete','0')"
 
         # List files first so the progress bar can show percentage and ETA.
         Write-Progress -Activity $act -Status 'Counting XPO files...' -PercentComplete 0
         $work = New-Object System.Collections.Generic.List[object]
         $counted = 0
         $countTimer = [System.Diagnostics.Stopwatch]::StartNew()
-        foreach ($pair in @(@('top', $topRoot), @('cus', $cusRoot))) {
+        foreach ($pair in @(,@($layer, $root))) {
             $di = New-Object System.IO.DirectoryInfo($pair[1])
             foreach ($fi in $di.EnumerateFiles('*.xpo', [System.IO.SearchOption]::AllDirectories)) {
                 $work.Add([pscustomobject]@{ Layer = $pair[0]; Root = $pair[1]; File = $fi })
@@ -700,7 +695,7 @@ function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keyword
         $status = AxRef-FormatProgressStatus ("Finished counting {0} XPO files" -f $total) $total $total $countTimer
         Write-Progress -Activity $act -Status $status -PercentComplete 0
 
-        $hitPaths = AxRef-GetKeywordHitPaths @($topRoot, $cusRoot) $keywords
+        $hitPaths = AxRef-GetKeywordHitPaths @($root) $keywords
         if ($null -ne $hitPaths -and $keywords.Count -gt 0) {
             Write-Host ("ripgrep shortlisted {0} keyword-matching XPO files." -f $hitPaths.Count)
         }
@@ -781,6 +776,7 @@ function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keyword
             AxRef-SqliteExec $db 'COMMIT'
             $transactionOpen = $false
         }
+        AxRef-SqliteExec $db "INSERT OR REPLACE INTO Meta(key,value) VALUES('complete','1')"
 
         if (-not $cancelled) {
             $deleteMethods = $statements.DeleteMethods
@@ -837,14 +833,36 @@ function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keyword
     }
 }
 
+function AxRef-BuildIndex([string]$topRoot, [string]$cusRoot, [string[]]$keywords, [bool]$rebuild, [bool]$indexOnly = $false, [bool]$rebuildTop = $false, [bool]$rebuildCus = $false) {
+    $entries = @{}; $hitTexts = @{}
+    $hits = New-Object System.Collections.Generic.List[object]
+    $paths = New-Object System.Collections.Generic.List[string]
+    $parsed = 0; $cancelled = $false
+    foreach ($pair in @(@('top', $topRoot), @('cus', $cusRoot))) {
+        $layer = $pair[0]
+        $force = ($rebuild -or ($layer -eq 'top' -and $rebuildTop) -or ($layer -eq 'cus' -and $rebuildCus))
+        $ix = AxRef-BuildLayerIndex $pair[1] $layer $keywords $force $indexOnly ($layer -eq 'top')
+        $paths.Add($ix.IndexPath)
+        foreach ($key in $ix.Entries.Keys) { $entries[$key] = $ix.Entries[$key] }
+        foreach ($key in $ix.HitTexts.Keys) { $hitTexts[$key] = $ix.HitTexts[$key] }
+        foreach ($hit in $ix.Hits) { $hits.Add($hit) }
+        $parsed += $ix.Parsed
+        if ($ix.Canceled) { $cancelled = $true; break }
+    }
+    return [pscustomobject]@{
+        Entries = $entries; Hits = $hits; HitTexts = $hitTexts; Parsed = $parsed
+        Canceled = $cancelled; IndexPaths = $paths.ToArray(); IndexedFiles = $entries.Count
+    }
+}
+
 # merges TOP and CUS entries into one model (CUS methods win)
-function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$indexPath = '', [bool]$lazyMethods = $false, [string]$activity = 'Building object model') {
+function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string[]]$indexPaths = @(), [bool]$lazyMethods = $false, [string]$activity = 'Building object model') {
     $model = [pscustomobject]@{
         Elems   = (New-Object System.Collections.Generic.List[object])
         ByKey   = @{}
         ByName  = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
         Methods = (New-Object System.Collections.Generic.List[object])
-        IndexPath = $indexPath
+        IndexPaths = $indexPaths
         CusObjectPrefix = $cusObjectPrefix
     }
     $cusKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -875,6 +893,7 @@ function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$inde
             if (-not $el) {
                 $el = [pscustomobject]@{
                     Key = $key; Type = $e.Type; Name = $e.Name; TopPath = $null; CusPath = $null
+                    TopRel = $null; CusRel = $null
                     DeclRefs = ','; DeclRefsLayer = $null
                     Methods = @{}; MethodsByName = @{}; Noise = $script:AxRefNoise.Contains($e.Name)
                     SourcesLoaded = (-not $lazyMethods)
@@ -888,8 +907,10 @@ function AxRef-BuildModel($entries, [string]$cusObjectPrefix = '', [string]$inde
                     $model.ByName[$e.Name] = $lst
                 }
             }
-            if ($layer -eq 'top') { $el.TopPath = $e.Path } else { $el.CusPath = $e.Path }
+            if ($layer -eq 'top') { $el.TopPath = $e.Path; $el.TopRel = $e.Rel }
+            else { $el.CusPath = $e.Path; $el.CusRel = $e.Rel }
             if ($e.DeclRefs.Length -gt 1) { $el.DeclRefs = $e.DeclRefs; $el.DeclRefsLayer = $layer }
+            if ($lazyMethods) { continue }
             foreach ($m in $e.Methods) {
                 $mk = AxRef-MKey $m.Owner $m.Name
                 $mo = $el.Methods[$mk]
@@ -964,22 +985,46 @@ function AxRef-BuildNameModel([string]$topRoot, [string]$cusRoot, [string]$cusOb
 
     $activity = 'Building object model'
     if ($nameFilters.Count -gt 0) { $activity = 'Pairing matching objects' }
-    $model = AxRef-BuildModel $entries $cusObjectPrefix '' $true $activity
+    $model = AxRef-BuildModel $entries $cusObjectPrefix @() $true $activity
     return [pscustomobject]@{ Entries = $entries; Model = $model }
 }
 
 function AxRef-LoadElementMethods($model, $el) {
     if ($el.SourcesLoaded) { return }
 
-    foreach ($source in @(@('top', $el.TopPath), @('cus', $el.CusPath))) {
+    foreach ($source in @(@('top', $el.TopPath, $el.TopRel, 0), @('cus', $el.CusPath, $el.CusRel, 1))) {
         if (-not $source[1]) { continue }
-        $text = [System.IO.File]::ReadAllText($source[1])
-        $parsed = AxRef-ParseText $text $el.Type ([System.IO.Path]::GetFileName($source[1]))
-        if ($parsed.DeclRefs.Length -gt 1) {
-            $el.DeclRefs = $parsed.DeclRefs
-            $el.DeclRefsLayer = $source[0]
+        if ($model.IndexPaths.Count -gt 0) {
+            $methods = New-Object System.Collections.Generic.List[object]
+            $db = AxRef-SqliteOpen $model.IndexPaths[$source[3]]
+            $stmt = [IntPtr]::Zero
+            try {
+                $stmt = AxRef-SqlitePrepare $db 'SELECT owner,name,calls,refs FROM Methods WHERE layer=?1 AND rel=?2'
+                AxRef-SqliteBindText $stmt 1 $source[0]
+                AxRef-SqliteBindText $stmt 2 $source[2]
+                while (($rc = [AxRefSqliteNative]::Step($stmt)) -eq 100) {
+                    $methods.Add([pscustomobject]@{
+                        Owner = (AxRef-SqliteColumnText $stmt 0); Name = (AxRef-SqliteColumnText $stmt 1)
+                        Calls = (AxRef-SqliteColumnText $stmt 2); Refs = (AxRef-SqliteColumnText $stmt 3)
+                    })
+                }
+                if ($rc -ne 101) { throw "SQLite method lookup failed with code $rc" }
+            }
+            finally {
+                if ($stmt -ne [IntPtr]::Zero) { [void][AxRefSqliteNative]::Finalize($stmt) }
+                [void][AxRefSqliteNative]::Close($db)
+            }
         }
-        foreach ($m in $parsed.Methods) {
+        else {
+            $text = [System.IO.File]::ReadAllText($source[1])
+            $parsed = AxRef-ParseText $text $el.Type ([System.IO.Path]::GetFileName($source[1]))
+            $methods = $parsed.Methods
+            if ($parsed.DeclRefs.Length -gt 1) {
+                $el.DeclRefs = $parsed.DeclRefs
+                $el.DeclRefsLayer = $source[0]
+            }
+        }
+        foreach ($m in $methods) {
             $mk = AxRef-MKey $m.Owner $m.Name
             $mo = $el.Methods[$mk]
             if ($mo) {
@@ -1027,6 +1072,7 @@ function AxRef-FindHits($model, $entries, [string[]]$keywords, $hitTexts, [strin
         $el = $model.ByKey[($e.Type + '|' + $e.Name).ToLowerInvariant()]
         if (-not $el) { continue }
         if ($e.Layer -eq 'top' -and $el.CusPath -and $cusObjectPrefix -and $e.Name.StartsWith($cusObjectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        AxRef-LoadElementMethods $model $el
         $ck = $e.Layer + '|' + $e.Rel
         if ($hitTexts.ContainsKey($ck)) { $text = $hitTexts[$ck] }
         else { $text = [System.IO.File]::ReadAllText($e.Path) }
@@ -1085,9 +1131,10 @@ function AxRef-FindCallers($model, $frontier) {
         elseif (-not $f.Elem.Noise) { [void]$elemOnly.Add($f.Elem.Name) }
     }
 
-    $db = AxRef-SqliteOpen $model.IndexPath
-    $statement = [IntPtr]::Zero
-    try {
+    foreach ($indexPath in $model.IndexPaths) {
+      $db = AxRef-SqliteOpen $indexPath
+      $statement = [IntPtr]::Zero
+      try {
         $statement = AxRef-SqlitePrepare $db 'SELECT e.source_layer,f.type,f.name,e.source_owner,e.source_method
 FROM Edges e JOIN Files f ON f.layer=e.source_layer AND f.rel=e.source_rel
 WHERE e.target=?1 COLLATE NOCASE AND e.kind=?2'
@@ -1098,6 +1145,7 @@ WHERE e.target=?1 COLLATE NOCASE AND e.kind=?2'
                 $elemKey = ($source.Type + '|' + $source.Name).ToLowerInvariant()
                 $elem = $model.ByKey[$elemKey]
                 if (-not $elem) { continue }
+                AxRef-LoadElementMethods $model $elem
                 $methodKey = AxRef-MKey $source.Owner $source.Method
                 $x = $elem.Methods[$methodKey]
                 if (-not $x -or $x.SourceLayer -ne $source.Layer) { continue }
@@ -1121,6 +1169,7 @@ WHERE e.target=?1 COLLATE NOCASE AND e.kind=?2'
                 $elemKey = ($source.Type + '|' + $source.Name).ToLowerInvariant()
                 $elem = $model.ByKey[$elemKey]
                 if (-not $elem) { continue }
+                AxRef-LoadElementMethods $model $elem
                 $methodKey = AxRef-MKey $source.Owner $source.Method
                 $x = $elem.Methods[$methodKey]
                 if ($x -and $x.SourceLayer -eq $source.Layer -and $seen.Add($x.Elem.Key + '|' + $x.Key)) {
@@ -1138,10 +1187,11 @@ WHERE e.target=?1 COLLATE NOCASE AND e.kind=?2'
                 }
             }
         }
-    }
-    finally {
+      }
+      finally {
         if ($statement -ne [IntPtr]::Zero) { [void][AxRefSqliteNative]::Finalize($statement) }
         [void][AxRefSqliteNative]::Close($db)
+      }
     }
     return , $res
 }
@@ -1530,6 +1580,8 @@ The sub folders mirror the AOT:
 
 Each object is one file `<ObjectName>.xpp`.
 
+{{SOURCECOVERAGE}}
+
 ## `_top` and `_cus` suffixes
 
 Two sources were used:
@@ -1594,6 +1646,7 @@ Static text analysis, so treat it as a good guide, not a guarantee:
     $doc = $doc.Replace('{{CUSOBJECTPREFIX}}', $cusObjectPrefix)
     $doc = $doc.Replace('{{CALLERDEPTH}}', [string]$info.CallerDepth).Replace('{{CALLEDDEPTH}}', [string]$info.CalledDepth)
     $doc = $doc.Replace('{{COUNT}}', [string]$manifestRows.Count).Replace('{{PROJECT}}', $projText)
+    $doc = $doc.Replace('{{SOURCECOVERAGE}}', [string]$info.SourceCoverage)
     [System.IO.File]::WriteAllText((Join-Path $out 'AGENTS.md'), $doc, (New-Object System.Text.UTF8Encoding($false)))
 
     $gitignore = @'
@@ -1602,6 +1655,242 @@ Static text analysis, so treat it as a good guide, not a guarantee:
 # Keep recommendation.md, TDD.md, and other Markdown documents trackable.
 '@
     [System.IO.File]::WriteAllText((Join-Path $out '.gitignore'), $gitignore, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# ===========================================================================
+#  sanitized snapshots
+# ===========================================================================
+function AxRef-ReadSnapshot([string]$folder, [bool]$allowIncomplete = $false) {
+    $pendingPath = Join-Path $folder '.axref-snapshot-pending'
+    if (-not $allowIncomplete -and (Test-Path -LiteralPath $pendingPath)) {
+        throw "Sanitized snapshot refresh is incomplete. Rerun the same sanitization command to resume: $folder"
+    }
+    $path = Join-Path $folder '.axref-snapshot.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Sanitized snapshot metadata not found: $path"
+    }
+    $snapshot = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if ($snapshot.Version -ne 1 -or $snapshot.Layer -notin @('top', 'cus')) {
+        throw "Unsupported sanitized snapshot: $path"
+    }
+    return $snapshot
+}
+
+function Export-AxRefSanitizedFolder {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceFolder,
+        [Parameter(Mandatory = $true)][string]$OutputFolder,
+        [Parameter(Mandatory = $true)][ValidateSet('top', 'cus')][string]$Layer
+    )
+    $source = (Resolve-Path -LiteralPath $SourceFolder -ErrorAction Stop).ProviderPath
+    if ($source.Length -gt [System.IO.Path]::GetPathRoot($source).Length) { $source = $source.TrimEnd('\') }
+    if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Not a source folder: $source" }
+    $output = [System.IO.Path]::GetFullPath($OutputFolder)
+    if ($output.Length -gt [System.IO.Path]::GetPathRoot($output).Length) { $output = $output.TrimEnd('\') }
+    $sourcePrefix = $source.TrimEnd('\') + '\'
+    $outputPrefix = $output.TrimEnd('\') + '\'
+    if ($sourcePrefix.StartsWith($outputPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $outputPrefix.StartsWith($sourcePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The sanitized output and XPO source folders must not overlap.'
+    }
+    New-Item -ItemType Directory -Force -Path $output | Out-Null
+    $ignorePath = Join-Path $output '.gitignore'
+    if (-not (Test-Path -LiteralPath $ignorePath)) {
+        [System.IO.File]::WriteAllText($ignorePath, "*.xpp`n.axref-snapshot.json`n.axref-snapshot-pending`n.axref-snapshot-*.tmp`n.axref-snapshot-*.bak`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+    $metaPath = Join-Path $output '.axref-snapshot.json'
+    $old = @{}
+    if (Test-Path -LiteralPath $metaPath) {
+        $snapshot = AxRef-ReadSnapshot $output $true
+        if ($snapshot.Layer -ne $Layer -or $snapshot.Source -ine $source) {
+            throw 'The sanitized folder belongs to a different layer or source folder.'
+        }
+        foreach ($entry in $snapshot.Entries) { $old[$entry.RelativePath] = $entry }
+    }
+    $pendingPath = Join-Path $output '.axref-snapshot-pending'
+    $pending = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path -LiteralPath $pendingPath) {
+        $lines = [System.IO.File]::ReadAllLines($pendingPath)
+        if ($lines.Count -eq 0) { throw "Invalid snapshot refresh state: $pendingPath" }
+        $owner = $lines[0] | ConvertFrom-Json
+        if ($owner.Source -ine $source -or $owner.Layer -ne $Layer) { throw "Snapshot refresh belongs to a different source or layer: $pendingPath" }
+        for ($i = 1; $i -lt $lines.Count; $i++) {
+            [void]$pending.Add([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($lines[$i])))
+        }
+        Write-Warning "Resuming an incomplete sanitized snapshot refresh: $output"
+    }
+    else {
+        $owner = [pscustomobject]@{ Source = $source; Layer = $Layer } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($pendingPath, ($owner + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    $entries = New-Object System.Collections.Generic.List[object]
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $written = 0; $scanned = 0
+    $activity = 'Sanitizing ' + $Layer.ToUpperInvariant() + ' XPO files'
+    try {
+      foreach ($fi in ([System.IO.DirectoryInfo]::new($source)).EnumerateFiles('*.xpo', [System.IO.SearchOption]::AllDirectories)) {
+        $scanned++
+        if (($scanned % 250) -eq 0) { Write-Progress -Activity $activity -Status ("Scanned {0}; sanitized {1}." -f $scanned, $written) }
+        $rel = $fi.FullName.Substring($source.Length).TrimStart('\', '/')
+        $cached = $old[$rel]
+        if ($cached -and -not $pending.Contains($cached.Output) -and $cached.Ticks -eq $fi.LastWriteTimeUtc.Ticks -and $cached.Length -eq $fi.Length -and
+            (Test-Path -LiteralPath (Join-Path $output $cached.Output) -PathType Leaf)) {
+            if (-not $seen.Add($cached.Output)) { throw "Duplicate sanitized output: $($cached.Output)" }
+            $entries.Add($cached)
+            continue
+        }
+        $text = [System.IO.File]::ReadAllText($fi.FullName)
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($fi.Name)
+        $kind = ''
+        $header = $script:AxRefHeadRx.Match($text)
+        if ($header.Success) { $name = $header.Groups['n'].Value; $kind = $header.Groups['k'].Value }
+        $relDir = [System.IO.Path]::GetDirectoryName($rel)
+        if ($null -eq $relDir) { $relDir = '' }
+        $type = AxRef-ResolveType $relDir $kind
+        $outputRel = Join-Path $type ($name + '.xpp')
+        $target = [System.IO.Path]::GetFullPath((Join-Path $output $outputRel))
+        if (-not $target.StartsWith($outputPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Invalid sanitized output path: $outputRel"
+        }
+        if (-not $seen.Add($outputRel)) { throw "Duplicate sanitized output: $outputRel" }
+        if ((Test-Path -LiteralPath $target) -and (-not $cached -or $cached.Output -ine $outputRel) -and -not $pending.Contains($outputRel)) {
+            throw "Refusing to overwrite an untracked sanitized file: $target"
+        }
+        if ($pending.Add($outputRel)) {
+            $encoded = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($outputRel))
+            [System.IO.File]::AppendAllText($pendingPath, ($encoded + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        [System.IO.File]::WriteAllText($target, (AxRef-Sanitize $text $type $name $Layer.ToUpperInvariant()), (New-Object System.Text.UTF8Encoding($false)))
+        $entries.Add([pscustomobject]@{
+            RelativePath = $rel; Type = $type; Name = $name; Output = $outputRel
+            Ticks = $fi.LastWriteTimeUtc.Ticks; Length = $fi.Length
+        })
+        $written++
+      }
+    }
+    finally {
+        Write-Progress -Activity $activity -Completed
+    }
+    foreach ($entry in $old.Values) {
+        if (-not $seen.Contains($entry.Output)) {
+            Write-Warning ("Obsolete sanitized file is no longer in the snapshot; remove it manually if not needed: {0}" -f (Join-Path $output $entry.Output))
+        }
+    }
+    $snapshot = [pscustomobject]@{ Version = 1; Layer = $Layer; Source = $source; Entries = @($entries.ToArray()) }
+    $tempMeta = Join-Path $output ('.axref-snapshot-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $backupMeta = Join-Path $output ('.axref-snapshot-' + [guid]::NewGuid().ToString('N') + '.bak')
+    try {
+        [System.IO.File]::WriteAllText($tempMeta, ($snapshot | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $metaPath) { [System.IO.File]::Replace($tempMeta, $metaPath, $backupMeta) }
+        else { [System.IO.File]::Move($tempMeta, $metaPath) }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempMeta) { Remove-Item -LiteralPath $tempMeta -Force -ErrorAction Stop }
+        if (Test-Path -LiteralPath $backupMeta) { Remove-Item -LiteralPath $backupMeta -Force -ErrorAction Stop }
+    }
+    $agentsPath = Join-Path $output 'AGENTS.md'
+    if (-not (Test-Path -LiteralPath $agentsPath)) {
+        $agents = @'
+# Sanitized AX reference library
+
+These X++ files are sanitized reading copies of Microsoft Dynamics AX 2012 R3 objects, not importable XPOs. Search by object name or code and read only the files needed for the task.
+
+The snapshot may be stale. TOP is the full exported layer; CUS contains customizations. When both are available, compare the TOP view with the CUS changes. Comments and some metadata are removed; object names and string literals remain.
+
+Use the Microsoft guidance on [Dynamics AX development best practices](https://learn.microsoft.com/en-us/previous-versions/dynamicsax-2012/developer/best-practices-for-microsoft-dynamics-ax-development) and [X++ coding standards](https://learn.microsoft.com/en-us/previous-versions/dynamicsax-2012/developer/x-coding-standards).
+'@
+        [System.IO.File]::WriteAllText($agentsPath, $agents, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    Remove-Item -LiteralPath $pendingPath -Force -ErrorAction Stop
+    Write-Host ("Sanitized {0} {1} files; {2} reused." -f $written, $Layer.ToUpperInvariant(), ($entries.Count - $written))
+}
+
+function Set-AxRefSanitizedFolders {
+    [CmdletBinding()]
+    param([string]$TopFolder, [string]$CusFolder)
+    $settingsPath = Join-Path $script:AxRefDir 'sanitized.json'
+    $settings = @{ Top = ''; Cus = '' }
+    if (Test-Path -LiteralPath $settingsPath) {
+        $previous = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+        $settings.Top = [string]$previous.Top; $settings.Cus = [string]$previous.Cus
+    }
+    foreach ($item in @(@('Top', $TopFolder), @('Cus', $CusFolder))) {
+        if (-not $PSBoundParameters.ContainsKey($item[0] + 'Folder')) { continue }
+        $value = $item[1]
+        if ($value) {
+            $value = (Resolve-Path -LiteralPath $value -ErrorAction Stop).ProviderPath
+            $snapshot = AxRef-ReadSnapshot $value
+            if ($snapshot.Layer -ine $item[0]) { throw "The $value snapshot is not the $($item[0]) layer." }
+        }
+        $settings[$item[0]] = $value
+    }
+    New-Item -ItemType Directory -Force -Path $script:AxRefDir | Out-Null
+    [System.IO.File]::WriteAllText($settingsPath, ($settings | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function AxRef-SelectSnapshotObjects($snapshots, [string[]]$fragments, [string]$cusObjectPrefix) {
+    $objects = @{}
+    foreach ($layer in @('top', 'cus')) {
+        if (-not $snapshots.ContainsKey($layer)) { continue }
+        $snapshot = $snapshots[$layer]
+        foreach ($entry in $snapshot.Data.Entries) {
+            $match = $false
+            foreach ($fragment in $fragments) {
+                if ($entry.Name.IndexOf($fragment, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $match = $true; break }
+            }
+            if (-not $match) { continue }
+            $key = ($entry.Type + '|' + $entry.Name).ToLowerInvariant()
+            $path = [System.IO.Path]::GetFullPath((Join-Path $snapshot.Folder $entry.Output))
+            if (-not $path.StartsWith($snapshot.Folder.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Invalid snapshot file path: $($entry.Output)"
+            }
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Sanitized snapshot file missing: $path" }
+            if (-not $objects.ContainsKey($key)) {
+                $objects[$key] = [pscustomobject]@{
+                    Key = $key; Type = $entry.Type; Name = $entry.Name
+                    TopPath = $null; CusPath = $null; Methods = @{}
+                    Noise = $script:AxRefNoise.Contains($entry.Name)
+                }
+            }
+            if ($layer -eq 'top') { $objects[$key].TopPath = $path } else { $objects[$key].CusPath = $path }
+        }
+    }
+    if ($cusObjectPrefix) {
+        foreach ($el in $objects.Values) {
+            if ($el.CusPath -and $el.Name.StartsWith($cusObjectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $el.TopPath = $null
+            }
+        }
+    }
+    return $objects
+}
+
+function AxRef-GetSnapshotPath($snapshots, [string]$layer, $el) {
+    if (-not $snapshots.ContainsKey($layer)) { return $null }
+    foreach ($entry in $snapshots[$layer].Data.Entries) {
+        if ($entry.Name -ine $el.Name -or $entry.Type -ine $el.Type) { continue }
+        $folder = $snapshots[$layer].Folder.TrimEnd('\')
+        $path = [System.IO.Path]::GetFullPath((Join-Path $folder $entry.Output))
+        if (-not $path.StartsWith($folder + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw "Invalid snapshot file path: $($entry.Output)" }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Sanitized snapshot file missing: $path" }
+        return $path
+    }
+    return $null
+}
+
+function AxRef-SnapshotTemplateModel($snapshots) {
+    $byName = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($layer in @('top', 'cus')) {
+        if (-not $snapshots.ContainsKey($layer)) { continue }
+        foreach ($entry in $snapshots[$layer].Data.Entries) {
+            if (-not $byName.ContainsKey($entry.Name)) {
+                $byName[$entry.Name] = @([pscustomobject]@{ Type = $entry.Type })
+            }
+        }
+    }
+    return [pscustomobject]@{ ByName = $byName }
 }
 
 # ===========================================================================
@@ -1622,7 +1911,14 @@ function Export-AxReference {
         [switch]$Project,
         [string]$ProjectName,
         [string]$ProjectSample,
-        [switch]$RebuildIndex
+        [switch]$RebuildIndex,
+        [switch]$RebuildTopIndex,
+        [switch]$RebuildCusIndex,
+        [string]$SanitizedTopFolder,
+        [string]$SanitizedCusFolder,
+        [switch]$SanitizeTop,
+        [switch]$SanitizeCus,
+        [switch]$UseXpoSanitization
     )
 
     $cwd = (Get-Location).Path
@@ -1632,27 +1928,116 @@ function Export-AxReference {
     $defTop = 'top'; $defCus = 'cus'
     if ($last) { $defTop = $last.Top; $defCus = $last.Cus }
 
-    if (-not $TopFolder) { $TopFolder = AxRef-Ask 'Top folder name (top layer, with or without customizations)' $defTop }
-    if (-not $CusFolder) { $CusFolder = AxRef-Ask 'CUS folder name (customizations only)' $defCus }
+    if ($PSBoundParameters.Count -eq 0) {
+        $action = AxRef-Ask 'Action: extract, sanitize-top, sanitize-cus, sanitize-both, or configure-sanitized' 'extract'
+        switch ($action.ToLowerInvariant()) {
+            'extract' { }
+            'sanitize-top' { $SanitizeTop = $true }
+            'sanitize-cus' { $SanitizeCus = $true }
+            'sanitize-both' { $SanitizeTop = $true; $SanitizeCus = $true }
+            'configure-sanitized' {
+                $settingsPath = Join-Path $script:AxRefDir 'sanitized.json'
+                $previous = $null
+                if (Test-Path -LiteralPath $settingsPath) { $previous = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json }
+                $topDefault = ''; $cusDefault = ''
+                if ($previous) { $topDefault = [string]$previous.Top; $cusDefault = [string]$previous.Cus }
+                $topSetting = AxRef-Ask 'Sanitized TOP folder (enter - to clear)' $topDefault
+                $cusSetting = AxRef-Ask 'Sanitized CUS folder (enter - to clear)' $cusDefault
+                if ($topSetting -eq '-') { $topSetting = '' }
+                if ($cusSetting -eq '-') { $cusSetting = '' }
+                Set-AxRefSanitizedFolders -TopFolder $topSetting -CusFolder $cusSetting
+                return
+            }
+            default { throw "Unknown action: $action" }
+        }
+    }
+
+    if (-not $TopFolder) {
+        if ($SanitizeCus -and -not $SanitizeTop) { $TopFolder = $defTop }
+        else { $TopFolder = AxRef-Ask 'Top folder name (top layer, with or without customizations)' $defTop }
+    }
+    if (-not $CusFolder) {
+        if ($SanitizeTop -and -not $SanitizeCus) { $CusFolder = $defCus }
+        else { $CusFolder = AxRef-Ask 'CUS folder name (customizations only)' $defCus }
+    }
 
     $topRoot = $TopFolder; $cusRoot = $CusFolder
     if (-not [System.IO.Path]::IsPathRooted($topRoot)) { $topRoot = Join-Path $cwd $topRoot }
     if (-not [System.IO.Path]::IsPathRooted($cusRoot)) { $cusRoot = Join-Path $cwd $cusRoot }
-    $topRoot = $topRoot.TrimEnd('\', '/'); $cusRoot = $cusRoot.TrimEnd('\', '/')
-    foreach ($p in @($topRoot, $cusRoot)) {
-        if (-not (Test-Path $p -PathType Container)) { Write-Error "Folder not found: $p"; return }
+    $topRoot = [System.IO.Path]::GetFullPath($topRoot)
+    $cusRoot = [System.IO.Path]::GetFullPath($cusRoot)
+    if ($topRoot.Length -gt [System.IO.Path]::GetPathRoot($topRoot).Length) { $topRoot = $topRoot.TrimEnd('\', '/') }
+    if ($cusRoot.Length -gt [System.IO.Path]::GetPathRoot($cusRoot).Length) { $cusRoot = $cusRoot.TrimEnd('\', '/') }
+    $requiredRoots = @($topRoot, $cusRoot)
+    if ($SanitizeTop -and -not $SanitizeCus) { $requiredRoots = @($topRoot) }
+    if ($SanitizeCus -and -not $SanitizeTop) { $requiredRoots = @($cusRoot) }
+    if ($SanitizeTop -or $SanitizeCus -or $BuildIndex) {
+        foreach ($p in $requiredRoots) {
+            if (-not (Test-Path $p -PathType Container)) { Write-Error "Folder not found: $p"; return }
+        }
     }
     New-Item -ItemType Directory -Force -Path $script:AxRefDir | Out-Null
     ([pscustomobject]@{ Top = $TopFolder; Cus = $CusFolder } | ConvertTo-Json) | Set-Content -Path $lastFile -Encoding UTF8
 
+    if ($SanitizeTop -or $SanitizeCus) {
+        if ($SanitizeTop) {
+            if (-not $SanitizedTopFolder) { $SanitizedTopFolder = AxRef-Ask 'Sanitized TOP output folder' '' }
+            if (-not $SanitizedTopFolder) { throw 'A sanitized TOP output folder is required.' }
+            Export-AxRefSanitizedFolder -SourceFolder $topRoot -OutputFolder $SanitizedTopFolder -Layer top
+            Set-AxRefSanitizedFolders -TopFolder $SanitizedTopFolder
+        }
+        if ($SanitizeCus) {
+            if (-not $SanitizedCusFolder) { $SanitizedCusFolder = AxRef-Ask 'Sanitized CUS output folder' '' }
+            if (-not $SanitizedCusFolder) { throw 'A sanitized CUS output folder is required.' }
+            Export-AxRefSanitizedFolder -SourceFolder $cusRoot -OutputFolder $SanitizedCusFolder -Layer cus
+            Set-AxRefSanitizedFolders -CusFolder $SanitizedCusFolder
+        }
+        return
+    }
+
+    $configuredFolders = @{}
+    if ($PSBoundParameters.ContainsKey('SanitizedTopFolder')) { $configuredFolders.TopFolder = $SanitizedTopFolder }
+    if ($PSBoundParameters.ContainsKey('SanitizedCusFolder')) { $configuredFolders.CusFolder = $SanitizedCusFolder }
+    if ($configuredFolders.Count -gt 0) { Set-AxRefSanitizedFolders @configuredFolders }
+    $snapshotSettingsPath = Join-Path $script:AxRefDir 'sanitized.json'
+    $snapshotSettings = $null
+    if (Test-Path -LiteralPath $snapshotSettingsPath) {
+        $snapshotSettings = Get-Content -LiteralPath $snapshotSettingsPath -Raw | ConvertFrom-Json
+    }
+    if (-not $PSBoundParameters.ContainsKey('SanitizedTopFolder') -and $snapshotSettings) { $SanitizedTopFolder = $snapshotSettings.Top }
+    if (-not $PSBoundParameters.ContainsKey('SanitizedCusFolder') -and $snapshotSettings) { $SanitizedCusFolder = $snapshotSettings.Cus }
+    $snapshots = @{}
+    if (-not $UseXpoSanitization -and -not $BuildIndex) {
+        foreach ($item in @(@('top', $SanitizedTopFolder, $topRoot), @('cus', $SanitizedCusFolder, $cusRoot))) {
+            if (-not $item[1]) { continue }
+            $folder = (Resolve-Path -LiteralPath $item[1] -ErrorAction Stop).ProviderPath
+            if ($folder.Length -gt [System.IO.Path]::GetPathRoot($folder).Length) { $folder = $folder.TrimEnd('\') }
+            $snapshot = AxRef-ReadSnapshot $folder
+            $source = [System.IO.Path]::GetFullPath($item[2])
+            if (Test-Path -LiteralPath $item[2] -PathType Container) {
+                $source = (Resolve-Path -LiteralPath $item[2] -ErrorAction Stop).ProviderPath
+            }
+            if ($source.Length -gt [System.IO.Path]::GetPathRoot($source).Length) { $source = $source.TrimEnd('\') }
+            if ($snapshot.Layer -ne $item[0] -or $snapshot.Source -ine $source) {
+                throw "Snapshot '$folder' does not correspond to the selected $($item[0]) XPO folder."
+            }
+            $snapshots[$item[0]] = [pscustomobject]@{ Folder = $folder; Data = $snapshot }
+        }
+        if ($snapshots.Count -gt 0 -and -not $BuildIndex) {
+            Write-Warning 'Sanitized snapshots may be stale. Refresh them after changing the source XPOs.'
+            $choice = AxRef-Ask 'Use sanitized snapshots where available? (Y/n; n sanitizes XPO files)' 'Y'
+            if ($choice -match '^(n|no)$') { $snapshots.Clear() }
+        }
+    }
+
     if ($BuildIndex) {
         Write-Host 'Building/updating the SQLite reference index. Press Ctrl+C to stop; completed batches are retained.'
         $noKeywords = [string[]]@()
-        $ix = AxRef-BuildIndex $topRoot $cusRoot $noKeywords ([bool]$RebuildIndex) $true
-        if ($ix.Canceled) { Write-Warning ("Index build stopped. Completed work is saved in '{0}' and will resume on the next run." -f $ix.IndexPath) }
+        $ix = AxRef-BuildIndex $topRoot $cusRoot $noKeywords ([bool]$RebuildIndex) $true ([bool]$RebuildTopIndex) ([bool]$RebuildCusIndex)
+        if ($ix.Canceled) { Write-Warning 'Index build stopped. Completed work is saved and will resume on the next run.' }
         else {
             Write-Host ("Index ready: {0} files; parsed this run: {1}." -f $ix.IndexedFiles, $ix.Parsed)
-            Write-Host ("Stored at {0}" -f $ix.IndexPath)
+            foreach ($path in $ix.IndexPaths) { Write-Host ("Stored at {0}" -f $path) }
         }
         return
     }
@@ -1715,6 +2100,14 @@ function Export-AxReference {
 
     # output folder
     $out = Join-Path $cwd 'reference'
+    foreach ($snapshot in $snapshots.Values) {
+        $snapshotRoot = [System.IO.Path]::GetFullPath($snapshot.Folder).TrimEnd('\')
+        $outputRoot = [System.IO.Path]::GetFullPath($out).TrimEnd('\')
+        if (($snapshotRoot + '\').StartsWith($outputRoot + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
+            ($outputRoot + '\').StartsWith($snapshotRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The reference output folder must not overlap a sanitized snapshot folder.'
+        }
+    }
     if (Test-Path $out) {
         Write-Host "Keeping existing reference folder '$out'. Existing objects will only be replaced after confirmation."
     }
@@ -1723,7 +2116,23 @@ function Export-AxReference {
     # Caller expansion beyond the seed level still uses the SQLite index.
     $nameOnlyFastPath = ($kws.Count -eq 0 -and $nameFilters.Count -gt 0 -and $CallerDepth -le 1)
     $directNameOnly = ($nameOnlyFastPath -and $CallerDepth -eq 0 -and $CalledDepth -eq 0)
-    if ($nameOnlyFastPath) {
+    $directSnapshots = ($directNameOnly -and $snapshots.Count -gt 0)
+    if (-not $directSnapshots) {
+        foreach ($p in @($topRoot, $cusRoot)) {
+            if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw "XPO folder not found: $p" }
+        }
+    }
+    if ($directSnapshots) {
+        if ($snapshots.Count -lt 2) { Write-Warning 'Only configured sanitized layers will be included in this direct extraction.' }
+        Write-Host 'Selecting matching files directly from sanitized snapshots...'
+        $snapshotObjects = AxRef-SelectSnapshotObjects $snapshots $nameFilters.ToArray() $CusObjectPrefix
+        $model = [pscustomobject]@{ Elems = $snapshotObjects.Values }
+        $hits = [pscustomobject]@{
+            Methods = (New-Object System.Collections.Generic.List[object])
+            Elems = (New-Object System.Collections.Generic.List[object])
+        }
+    }
+    elseif ($nameOnlyFastPath) {
         if ($directNameOnly) {
             Write-Host 'Scanning object names and pairing matching TOP/CUS files...'
             $catalog = AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix $nameFilters.ToArray()
@@ -1742,15 +2151,15 @@ function Export-AxReference {
     }
     else {
         Write-Host 'Reading and updating the SQLite XPO index (unchanged files reuse the cache)...'
-        $ix = AxRef-BuildIndex $topRoot $cusRoot $kws.ToArray() ([bool]$RebuildIndex)
+        $ix = AxRef-BuildIndex $topRoot $cusRoot $kws.ToArray() ([bool]$RebuildIndex) $false ([bool]$RebuildTopIndex) ([bool]$RebuildCusIndex)
         if ($ix.Canceled) {
-            Write-Warning ("Index update stopped. Completed work is saved in '{0}'. Rerun axref to resume." -f $ix.IndexPath)
+            Write-Warning 'Index update stopped. Completed work is saved. Rerun axref to resume.'
             return
         }
-        Write-Host ('SQLite index: ' + $ix.IndexPath)
+        foreach ($path in $ix.IndexPaths) { Write-Host ('SQLite index: ' + $path) }
         Write-Host ('Files: ' + $ix.Entries.Count + ', (re)parsed this run: ' + $ix.Parsed + ', files containing a keyword: ' + $ix.Hits.Count)
-        $model = AxRef-BuildModel $ix.Entries $CusObjectPrefix $ix.IndexPath
-        Write-Host ('Objects: ' + $model.Elems.Count + ', methods: ' + $model.Methods.Count)
+        $model = AxRef-BuildModel $ix.Entries $CusObjectPrefix $ix.IndexPaths $true
+        Write-Host ('Objects: ' + $model.Elems.Count + '; methods loaded on demand.')
         $hits = AxRef-FindHits $model $ix.Hits $kws.ToArray() $ix.HitTexts $CusObjectPrefix
     }
 
@@ -1873,10 +2282,19 @@ function Export-AxReference {
             if (-not $src[1]) { continue }
             $suffix = ''
             if ($both) { $suffix = $src[2] }
-            $text = [System.IO.File]::ReadAllText($src[1])
-            $clean = AxRef-Sanitize $text $el.Type $el.Name $src[3]
             $fn = $el.Name + $suffix + '.xpp'
-            [System.IO.File]::WriteAllText((Join-Path $dir $fn), $clean, $utf8)
+            $cachedPath = $null
+            if ($directSnapshots) { $cachedPath = $src[1] }
+            elseif ($snapshots.Count -gt 0) { $cachedPath = AxRef-GetSnapshotPath $snapshots $src[0] $el }
+            if ($cachedPath) {
+                [System.IO.File]::Copy($cachedPath, (Join-Path $dir $fn), $true)
+            }
+            else {
+                if ($snapshots.ContainsKey($src[0])) { Write-Warning ("No sanitized snapshot for {0}\{1} in {2}; sanitizing the XPO." -f $el.Type, $el.Name, $src[3]) }
+                $text = [System.IO.File]::ReadAllText($src[1])
+                $clean = AxRef-Sanitize $text $el.Type $el.Name $src[3]
+                [System.IO.File]::WriteAllText((Join-Path $dir $fn), $clean, $utf8)
+            }
             $names.Add(($el.Type + '\' + $fn))
         }
         $fileMap[$el.Key] = $names
@@ -1898,7 +2316,10 @@ function Export-AxReference {
         $tpl = AxRef-LoadTemplate
         if ($ProjectSample) {
             $templateModel = $model
-            if ($directNameOnly) {
+            if ($directSnapshots) {
+                $templateModel = AxRef-SnapshotTemplateModel $snapshots
+            }
+            elseif ($directNameOnly) {
                 Write-Host 'Cataloging all objects to learn the project template...'
                 $templateModel = (AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix).Model
             }
@@ -1912,7 +2333,10 @@ function Export-AxReference {
             $sp = AxRef-Ask 'Path to that sample project .xpo (Enter to skip)' ''
             if ($sp) {
                 $templateModel = $model
-                if ($directNameOnly) {
+                if ($directSnapshots) {
+                    $templateModel = AxRef-SnapshotTemplateModel $snapshots
+                }
+                elseif ($directNameOnly) {
                     Write-Host 'Cataloging all objects to learn the project template...'
                     $templateModel = (AxRef-BuildNameModel $topRoot $cusRoot $CusObjectPrefix).Model
                 }
@@ -1945,10 +2369,20 @@ function Export-AxReference {
         elseif (-not $tpl) { Write-Warning 'Project xpo skipped (no template).' }
     }
 
+    $sourceCoverage = ''
+    if ($directSnapshots) {
+        $sourceCoverage = '**Snapshot coverage:** This extraction used sanitized snapshots, which may be stale.'
+        if ($snapshots.Count -lt 2) {
+            $sourceCoverage += ' Only configured layers were searched; an absent TOP or CUS file does not establish that the object is absent from that layer.'
+        }
+    }
+    elseif ($snapshots.Count -gt 0) {
+        $sourceCoverage = '**Snapshot coverage:** Some output files may have been copied from sanitized snapshots, which may be stale.'
+    }
     $info = [pscustomobject]@{
         Keywords = $kws.ToArray(); ObjectNameContains = $nameFilters.ToArray(); CusObjectPrefix = $CusObjectPrefix
         CallerDepth = $CallerDepth; CalledDepth = $CalledDepth
-        When = (Get-Date).ToString('yyyy-MM-dd HH:mm'); ProjectFile = $projectFile
+        When = (Get-Date).ToString('yyyy-MM-dd HH:mm'); ProjectFile = $projectFile; SourceCoverage = $sourceCoverage
     }
     AxRef-WriteDocs $out $info $sel $roles $fileMap
 

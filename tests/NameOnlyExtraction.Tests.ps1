@@ -49,9 +49,9 @@ ENDSOURCE
     $buildModel = ${function:AxRef-BuildModel}
     $script:modelEntryCounts = New-Object System.Collections.Generic.List[int]
     function AxRef-BuildModel {
-        param($entries, [string]$cusObjectPrefix = '', [string]$indexPath = '', [bool]$lazyMethods = $false, [string]$activity = 'Building object model')
+        param($entries, [string]$cusObjectPrefix = '', [string[]]$indexPaths = @(), [bool]$lazyMethods = $false, [string]$activity = 'Building object model')
         $script:modelEntryCounts.Add($entries.Count)
-        & $buildModel $entries $cusObjectPrefix $indexPath $lazyMethods $activity
+        & $buildModel $entries $cusObjectPrefix $indexPaths $lazyMethods $activity
     }
     Set-Location $testRoot
     Export-AxReference -TopFolder $top -CusFolder $cus -ObjectNameContains 'sEeD' -CusObjectPrefix '' -CallerDepth 0 -CalledDepth 0

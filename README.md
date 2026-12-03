@@ -78,7 +78,7 @@ Run `axref` from a working folder. By default, the extractor looks for folders n
 axref
 ```
 
-The command asks for the TOP and CUS folders, then for search criteria. Enter one or more keywords to find source-code matches, or press Enter to skip keyword search and use object-name fragments alone. Name fragments are case-insensitive substrings; for example, `PurchAgree` matches object names containing that text. If keywords are omitted, caller and called depth default to zero so a name-only run stays focused on the matching objects. You can change either depth when prompted.
+The command first offers extraction, sanitizing TOP or CUS, or configuring sanitized folders. For extraction it asks for the TOP and CUS XPO folders, then for search criteria. Enter one or more keywords to find source-code matches, or press Enter to skip keyword search and use object-name fragments alone. Name fragments are case-insensitive substrings; for example, `PurchAgree` matches object names containing that text. If keywords are omitted, caller and called depth default to zero so a name-only run stays focused on the matching objects. You can change either depth when prompted.
 
 It also asks whether to include optional object types (such as jobs, menus, EDTs, and security objects), and whether to create a project XPO. When an output object already exists, answer `y` or `n` for that object, `a` to replace all remaining existing objects, or `s` to skip all remaining existing objects.
 
@@ -104,7 +104,7 @@ Pass multiple fragments as an array:
 axref -ObjectNameContains PurchAgree,SalesLine
 ```
 
-With no keywords and both depths set to `0`, the extractor scans the XPO headers but keeps only matching objects in memory; it does not build the SQLite index or load method references. Learning a project template from a sample still requires a catalog of all objects.
+With no keywords and both depths set to `0`, the extractor uses configured sanitized snapshots directly by default: it copies matches without indexing XPOs or building an object model, even if the configured XPO folders are temporarily unavailable. Only configured snapshot layers are included. Without a snapshot, or when you opt to sanitize from XPOs instead, it scans XPO headers but keeps only matching objects in memory.
 
 Keyword and name searches can be combined:
 
@@ -114,13 +114,30 @@ axref -Keyword validateWrite -ObjectNameContains PurchAgree,SalesLine -CusObject
 
 `-CusObjectPrefix` optionally limits the CUS-only object handling to the specified object-name prefix.
 
+### Sanitized TOP and CUS snapshots
+
+Create either snapshot independently; these commands save the resulting folder settings for later runs:
+
+```powershell
+axref -TopFolder .\top -SanitizeTop -SanitizedTopFolder .\sanitized-top
+axref -CusFolder .\cus -SanitizeCus -SanitizedCusFolder .\sanitized-cus
+```
+
+Run the same command again to refresh a snapshot. Unchanged XPO files are reused; changed files are sanitized again. If a refresh is interrupted, rerun it to resume; an incomplete snapshot cannot be used for extraction. If an XPO is removed or renamed, its old sanitized file is excluded from the snapshot metadata but left on disk, with a warning, so user files are not deleted automatically. Remove obsolete files manually if necessary before browsing the folder directly.
+
+To configure existing snapshots created by this utility, use `Set-AxRefSanitizedFolders -TopFolder <path> -CusFolder <path>` or choose `configure-sanitized` in the interactive menu. Pass an empty string to clear a setting. A configured snapshot must correspond to the selected source XPO folder and layer.
+
+When a snapshot is configured, extraction warns that it may be stale and offers to sanitize the XPOs instead. `-UseXpoSanitization` selects that alternative without the prompt. For other searches, XPOs remain the authoritative source for matching and indexing; available snapshot files are reused when writing the output, and missing snapshot objects are sanitized from XPOs.
+
+Snapshots can be stale until refreshed, and TOP exports containing merged customizations may also become stale when CUS changes. They retain object names and string literals, which can be sensitive. The generated snapshot `.gitignore` ignores `.xpp` files and metadata; do not assume sanitization makes the content safe to share.
+
 ### Build or refresh the index only
 
 ```powershell
 axref -BuildIndex
 ```
 
-The index is stored under `$HOME\.axref`. Keyword searches and searches with caller depth above `1` update and reuse this index, which avoids reparsing unchanged XPO files. Use `-RebuildIndex` on those extraction runs to rebuild it from the selected source folders. Name-only searches with caller depth `0` or `1` do not update the index.
+Separate TOP and CUS indexes are stored under `$HOME\.axref`. The first indexed run builds both. Later indexed runs reuse TOP without checking for changes and update CUS incrementally. After a TOP export changes, refresh it explicitly with `axref -BuildIndex -RebuildTopIndex`; use `-RebuildCusIndex` for CUS or `-RebuildIndex` for both. The new per-layer indexes are built separately from older pair-specific caches. Name-only searches with caller depth `0` or `1` do not update the index.
 
 ## Output
 
@@ -149,7 +166,10 @@ The reference folder gives the agent focused AX context to reason from. Use the 
 | `-CallerDepth`, `-CalledDepth` | Number of relationship levels to follow in either direction. |
 | `-MaxObjects` | Maximum number of objects to include (default `400`). |
 | `-BuildIndex` | Build/update the index without extracting a reference set. |
-| `-RebuildIndex` | Rebuild the index during extraction. |
+| `-RebuildIndex`, `-RebuildTopIndex`, `-RebuildCusIndex` | Rebuild both indexes or the selected layer during an indexed run. |
+| `-SanitizeTop`, `-SanitizeCus` | Build or refresh the corresponding sanitized snapshot, then exit. |
+| `-SanitizedTopFolder`, `-SanitizedCusFolder` | Set and save snapshot folders; required when building the corresponding snapshot. |
+| `-UseXpoSanitization` | Ignore configured snapshots and sanitize from XPOs for this extraction. |
 | `-Project`, `-ProjectName`, `-ProjectSample` | Generate an AX project XPO, choose its objects interactively by type, set its name, and/or provide a sample project used to learn the project layout. |
 
 To inspect the command syntax after dot-sourcing the script:
@@ -160,7 +180,7 @@ Get-Command axref -Syntax
 
 ## Technical design
 
-For indexed searches, the extractor uses ripgrep when available to find XPO files containing requested keywords quickly; PowerShell retains a fallback search path. It parses XPO files with compiled .NET regular expressions and stores file metadata, parsed object data, methods, and reference edges in a SQLite index under `$HOME\.axref`. The index is keyed to the source roots and reuses cached parses for unchanged files; changed files are reparsed during later runs. Name-only searches with caller depth `0` or `1` instead scan XPO headers and load method details on demand for called-object traversal. When both depths are `0`, only matching objects are retained.
+For indexed searches, the extractor uses ripgrep when available to find XPO files containing requested keywords quickly; PowerShell retains a fallback search path. It parses XPO files with compiled .NET regular expressions and stores file metadata, parsed object data, methods, and reference edges in separate per-layer SQLite indexes under `$HOME\.axref`. It loads the object catalog into memory and loads indexed methods on demand. Name-only searches with caller depth `0` or `1` instead scan XPO headers and load method details on demand for called-object traversal. When both depths are `0`, only matching objects are retained, or matching snapshot files are copied directly if snapshots are enabled.
 
 It builds an in-memory model from TOP and CUS entries, resolves object types and references, and uses the CUS data for customizations while retaining TOP data for the full object view. Keyword matches and object-name matches seed selection. Caller traversal uses reverse reference edges; called-object traversal follows references outward. Both honor the configured depth, included types, and object limit.
 
